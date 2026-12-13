@@ -16,7 +16,7 @@
 //! the raw §22 index rasters) is [`crate::GifFile`]; these types are
 //! the common floor every image crate shares, not a replacement for it.
 //!
-//! When the `registry` feature is enabled, [`crate::registry`] adds the
+//! When the `registry` feature is enabled, `crate::registry` adds the
 //! `From<GifImage> for oxideav_core::VideoFrame` conversion and its
 //! inverse so the framework `Decoder` / `Encoder` are thin adapters
 //! over the same functions.
@@ -29,7 +29,7 @@ use crate::image::{DisposalMethod, Rgb, Version};
 /// Pixel layouts the standalone `oxideav-gif` API can produce / consume.
 ///
 /// Variant names mirror `oxideav_core::PixelFormat` exactly, so the
-/// [`crate::registry`] conversion layer is a 1:1 match-and-rebuild
+/// `crate::registry` conversion layer is a 1:1 match-and-rebuild
 /// rather than a re-pack. Every GIF layout is packed (one plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

@@ -9,7 +9,7 @@
 //! contract variants (`InvalidData`, `Unsupported`, `LimitExceeded`,
 //! `Io`) are present alongside the GIF-specific `UnexpectedEof` and
 //! `InvalidInput`. When the `registry` feature is enabled,
-//! [`crate::registry`] adds `From<GifError> for oxideav_core::Error` so
+//! `crate::registry` adds `From<GifError> for oxideav_core::Error` so
 //! the framework `Decoder` / `Encoder` can bubble these up unchanged.
 
 use core::fmt;
