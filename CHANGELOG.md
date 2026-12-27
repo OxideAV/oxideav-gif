@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/OxideAV/oxideav-gif/compare/v0.0.17...v0.0.18) - 2026-12-27
+
+### Other
+
+- layers, plays and background colour through the registry
+- Layers through the registry: decoder option, encoder record, plays, background
+
 ### Added
 
 - Layer carriage through the registry (OxideAV/oxideav-image #5). The `gif` decoder takes a `layers` option (`GifDecoderOptions`, `GifDecoder::with_layers`; declared as the codec's decoder option schema): instead of composited canvases it emits every graphic-rendering block as it is stored — a frame of the block's own size carrying an `image-layer` blob (`LayerRecord`: §20 Left / Top Position, own width / height, §23.c.iv disposal, blend *over*, canvas words `0` = the stream's Logical Screen). Animations come out `Rgba` (alpha 0 at the Transparency Index), a still in the layout the default decoder has for it, cut to the image. Off by default; the composited output is unchanged.
