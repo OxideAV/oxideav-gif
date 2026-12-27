@@ -22,7 +22,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 # Without `registry` the crate exposes only the standalone
 # `decode` / `encode` / `compose` API plus crate-local `GifImage` /
 # `Error` types using std primitives.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 [features]
 default = ["registry"]

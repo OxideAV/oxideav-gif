@@ -16,7 +16,7 @@ path = ".."
 
 # The `demux` target drives the container through the framework types.
 [dependencies.oxideav-core]
-version = "0.1"
+version = "0.3"
 
 # Prevent this from interfering with workspaces
 [workspace]
