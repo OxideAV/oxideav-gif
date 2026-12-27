@@ -112,9 +112,11 @@ time base **1/100 s** (the §23.c.vii Delay Time tick):
 | Still (one §20 image) | `width` / `height` = the Logical Screen; `pixel_format` = what `decode` returns (`Pal8` / `Rgba`); the palette as RGB triplets in `extradata` for `Pal8` | one packet holding the whole file, `pts 0` |
 | Animation (two or more graphic-rendering blocks, or a Plain Text block) | `pixel_format = Rgba` (the composited canvas, as `decode_all`), `extradata` marks the stream as an animation (`container::is_animation_stream`) | one packet per graphic-rendering block, each a complete single-frame GIF data stream (the file's header / Logical Screen / Global Color Table + the blocks leading up to and including that frame + a Trailer); `pts` cumulative, `duration` = the frame's Delay Time (`None` without a GCE); only the first is a keyframe |
 
-`Demuxer::metadata()` carries `("loop_count", n)` from the NETSCAPE2.0 /
-ANIMEXTS1.0 *Looping* block and one `("comment", text)` per §24 Comment
-Extension; the stream's `params.blobs` carry the ICC / Exif / XMP
+`Demuxer::metadata()` carries `("loop_count", plays)` from the
+NETSCAPE2.0 / ANIMEXTS1.0 *Looping* block, `("background_color",
+"#rrggbbff")` from the §18 Background Color Index and one
+`("comment", text)` per §24 Comment Extension (see *Layers and
+stream-level facts* below for the first two); the stream's `params.blobs` carry the ICC / Exif / XMP
 extensions and the comments as framework blobs (see *Metadata and
 colour*). The decoder reads the `extradata` record: on an animation
 stream it keeps one §23 canvas across packets, so the registry yields
@@ -147,13 +149,72 @@ standalone functions.
 | Key | Written as | Read back as |
 |---|---|---|
 | `comment` (repeatable) | one §24 Comment Extension per pair, in order, ahead of the first image (§24.e.ii); the value's UTF-8 bytes (§24.e.i recommends 7-bit ASCII; nothing is transcoded); an empty value writes nothing; a comment a packet or `gif-comment` blob already carries with the same text is written once (the blob lends its raw bytes, so a non-UTF-8 comment survives a remux that hands over both channels) | one `("comment", text)` per extension, lossy UTF-8 |
-| `loop_count` | the NETSCAPE2.0 *Looping* block (`0` = forever, `n` = `n` repeats), replacing the packets' own block and the stream's `loop_count` option; `-1` writes none; anything else is `InvalidData` | `("loop_count", n)` |
+| `loop_count` | the number of **plays** (`0` = forever), written as the NETSCAPE2.0 *Looping* block — whose field counts repeats, so `n` plays are stored as `n − 1`; one play (or `-1`) writes no block; more than 65 536 plays saturate at the 16-bit field. Replaces the packets' own block and the stream's `loop_count` option; a value that is not a number is `InvalidData` | `("loop_count", plays)`: field `0` → `0`, field `n` → `n + 1`, no block → no pair |
+| `background_color` | straight RGBA in hexadecimal (`#rrggbb`, `#rrggbbaa`, `#rrrrggggbbbbaaaa`), written as the §18.c.vii Background Color Index: the Global Color Table entry holding the colour, a new entry when the table has fewer than 256, else the closest entry. A transparent colour (alpha below 128) or a file without a Global Color Table has no such field: the file is left as it is. A malformed value is `InvalidData` | `("background_color", "#rrggbbff")` — the Global Color Table entry at the Background Color Index; no pair without a table or with an index past it |
 | anything else (`title`, `artist`, `copyright`, …) | dropped without an error — not folded into a comment, so a read-back never invents a `comment` | — |
 
 A later call replaces the earlier set, `&[]` clears it, a call after
 the trailer is `InvalidData`. With no carried key set a single packet
 is still written verbatim. `demux.metadata()` + the stream blobs muxed
 back reproduce the same pairs and blobs (`tests/registry_text_metadata.rs`).
+
+### Layers and stream-level facts
+
+An animated GIF is a stack of layers: each §20 image has its own
+rectangle on the §18 Logical Screen and a §23 disposal method. By
+default the decoder composites them (above). With the decoder option
+**`layers`** it hands them out as they are stored, and the encoder
+writes them back from the same record — the `image-layer` frame blob of
+the image gateway (`oxideav-image`, `LayerRecord`; restated in
+`oxideav_gif::layer`, which does not depend on it).
+
+```rust,ignore
+let mut params = demuxer.streams()[0].params.clone();
+params.options.insert("layers", "true");          // GifDecoderOptions
+let mut decoder = ctx.codecs.first_decoder(&params)?;
+// each frame: planes of the layer's own size + the record
+let record = oxideav_gif::LayerRecord::from_frame(&frame)?.unwrap();
+// record.x, record.y, record.width, record.height, record.dispose, record.blend
+```
+
+| | Decoder, `layers = true` | Encoder, frame with the record |
+|---|---|---|
+| Canvas | the stream's `width × height` (the Logical Screen); the record's canvas words are `0` | the stream's `width × height` becomes the Logical Screen of the packet; non-zero canvas words must repeat it (`InvalidData` otherwise) |
+| Offset, size | §20 Left / Top Position, Width / Height; the frame's planes hold the layer's own size | written as given; a layer reaching outside the canvas (negative offsets included) is cut to it; one entirely outside becomes a single transparent pixel at the nearest canvas position, so the frame and its delay stay |
+| Disposal | §23.c.iv Disposal Method `0`–`3` → `0` unspecified, `1` none, `2` background, `3` previous (no Graphic Control Extension = `0`) | the same codes back |
+| Blend | always *over* (`0`) | *over* as stored — pixels with alpha below 128 take the Transparency Index and leave the canvas alone; *source* (`1`) is written as *over*, GIF having no replace: the same picture whenever the layer has no transparent pixel or lies on transparent canvas |
+| Pixels | animation: `Rgba`, opaque where the image paints, `[0, 0, 0, 0]` at its Transparency Index (a Plain Text block is its rendered grid); still: the layout the default decoder has for the file (`Pal8` + the same palette and palette-alpha record, or `Rgba`), cut to the image | any declared input layout, at the record's size |
+| Delay | the packet's `duration` (centiseconds), as for composited frames | the packet's `duration`, set by the muxer |
+
+The record is 28 bytes, little-endian: version `1`; disposal; blend; a
+zero byte; canvas width, height (`u32`, `0` = the stream's); offset x,
+y (`i32`); the layer's width, height (`u32`). The encoder lists the kind
+in `CodecCapabilities::embedded_blob_kinds`. A frame without the record
+is a full picture, exactly as before, and a record that does not parse
+is `InvalidData`. The muxer writes layer packets with their rectangles,
+offsets and disposal methods untouched; only a stream of plain
+full-canvas pictures is rebuilt as inter-frame deltas
+(`optimize_animation`).
+
+Stream-level facts travel once, as container metadata, never per frame:
+
+| Fact | Read (`Demuxer::metadata`) | Written (`Muxer::set_metadata`) |
+|---|---|---|
+| Canvas | the stream's `width` / `height` | the stream's `width` / `height` |
+| Loop count | `loop_count` = **plays**, `0` = forever (`container::repeats_to_plays`: the *Looping* field `n` is `n + 1` plays; no block = no pair, the file plays once) | `loop_count` = plays (`container::plays_to_repeats`) |
+| Background colour | `background_color` = `#rrggbbff`, the Global Color Table entry at the Background Color Index | `background_color`, mapped to a table index as described above |
+
+The `loop_count` **option** of the encoder / muxer stream parameters is
+unchanged and stays in the file's own unit (`0` forever, `n` repeats,
+`-1` no block); only the metadata key counts plays.
+
+Checked against ImageMagick and FFmpeg run as opaque tools
+(`tests/layers_blackbox.rs`): a file written from records is read by
+ImageMagick with the same geometry, offsets, disposal, delays and
+iterations, and both tools compose it to the canvases this crate
+composes; their own files come out of `layers` mode with the records
+ImageMagick reports and compose from those records to the tools'
+canvases.
 
 ## Supported layouts
 

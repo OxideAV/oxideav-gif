@@ -41,7 +41,78 @@ options — `version` (`auto` / `87a` / `89a`), `background_index`,
 `pixel_aspect_ratio` (0..=255) and `color_table` (`auto` / `global` /
 `local`) — and the muxer keeps them when it merges packets; comments
 ride the `gif-comment` blobs / `comment` metadata pairs and the loop
-the `loop_count` option / metadata pair, as before.
+the `loop_count` option (the file's unit: `0` forever, `n` repeats,
+`-1` no block) or the `loop_count` metadata pair (plays: `0` forever,
+`n` plays = `n − 1` repeats, one play = no block).
+
+### Layers through the registry
+
+The image gateway's layer model — canvas, per-frame rectangle, disposal
+and blend, loop count, background colour — maps onto GIF one to one
+except for blending, and travels in the framework's own carriers:
+
+| Fact | Carrier | GIF field |
+|---|---|---|
+| Canvas | stream `width` / `height` | §18 Logical Screen Width / Height |
+| Rectangle | frame blob `image-layer`: offset x, y; own width, height | §20 Image Left / Top Position, Width / Height |
+| Disposal | the record's disposal byte `0`–`3` | §23.c.iv Disposal Method `0`–`3` |
+| Blend | the record's blend byte | none: always *over* (a pixel at the §23.c.viii Transparency Index leaves the canvas alone) |
+| Delay | packet `duration`, 1/100 s | §23.c.vii Delay Time |
+| Loop count | container metadata `loop_count`, plays | NETSCAPE2.0 *Looping* field, repeats (`plays − 1`) |
+| Background colour | container metadata `background_color`, `#rrggbbaa` | §18.c.vii Background Color Index into the Global Color Table |
+
+`src/layer.rs` restates the 28-byte record (the crate cannot depend on
+`oxideav-image`); `layer::tests::wire_form_is_the_documented_28_bytes`
+and `tests/registry_layers.rs` pin the exact bytes.
+
+- **Decoder.** `layers` is a decoder option (`GifDecoderOptions`,
+  schema registered with the codec). The option is read once when the
+  decoder is built; unset, `send_packet` takes the composited path it
+  always took, with one branch added. Set, a packet is parsed and each
+  graphic-rendering block rendered on its own rectangle
+  (`compose::render_layer`) — no canvas is allocated, so a layered
+  decode of sub-rectangle frames produces fewer bytes than a composited
+  one. A still keeps its native layout (`api::first_frame_layer`: the
+  first-frame composer with the image's rectangle as the canvas), so
+  the stream's `pixel_format` describes layers and canvases alike. A
+  block with a zero side is one transparent pixel (the frame count and
+  timing are the composited path's). The byte limit is checked against
+  each layer's own size.
+- **Encoder.** The frame's blob list is decoded once per frame (as
+  before, for the metadata) and searched for the record. With one, the
+  planes are read at the record's size, cut to the canvas
+  (`LayerRecord::visible_rect`), encoded as a single image and the
+  resulting stream given the canvas as its Logical Screen, the offset
+  and the disposal. Nothing is stored across frames: every packet is
+  still a complete `<GIF Data Stream>`.
+- **Muxer.** Packets are merged as before. The inter-frame rebuild
+  (`GifFile::optimize`) is skipped when any packet's image does not
+  cover its screen at `(0, 0)` or states a disposal method — a layout
+  somebody chose. The background colour is applied after the rebuild,
+  which lays the Global Color Table out anew.
+
+What GIF cannot store, and what is written instead:
+
+| Asked for | Written |
+|---|---|
+| a layer partly outside the canvas | the part on the canvas (§20: the image must fit the Logical Screen) |
+| a layer entirely outside | one transparent pixel at the nearest canvas position, with the layer's disposal and delay |
+| blend *source* | *over* — identical unless the layer has transparent pixels over painted canvas |
+| a background colour the full 256-entry table lacks | the closest entry (squared RGB distance) |
+| a transparent background colour, or any without a Global Color Table | nothing; the Background Color Index is left as it is |
+| more than 65 536 plays | 65 535 repeats |
+| partial alpha | the one Transparency Index for alpha below 128, opaque otherwise (as for any frame) |
+
+Observed with the tools run as black boxes (`tests/layers_blackbox.rs`,
+ImageMagick 7 and FFmpeg): ImageMagick's `Iterations` equals the
+`loop_count` key on every file tried (its own with `-loop 4`, FFmpeg's
+`-loop 2` file, which stores a field of 2 and reads as 3 plays in
+both); both tools compose a file written from records to the canvases
+this crate composes. One difference in reading, not in the records:
+after a "restore to background" disposal ImageMagick shows the area
+transparent, FFmpeg (on the file tried) and this crate's compositor
+show the background colour; the layers and their records are the same either way, and a
+consumer of `layers` mode chooses.
 
 Cross-checked with ImageMagick 7.1.2 as a black box: frame geometry
 and offsets, disposal, delay, interlace, transparent colour, background
@@ -777,7 +848,7 @@ cleared 437K runs in 46 s with zero finds at round 318).
 
 ## Benchmarking
 
-`benches/` ships four [Criterion](https://github.com/bheisler/criterion.rs)
+`benches/` ships five [Criterion](https://github.com/bheisler/criterion.rs)
 harnesses driving the decoder, encoder, end-to-end roundtrip, and
 direct Appendix F LZW codec-pair hot paths. Each scenario synthesises
 its inputs on the fly — no committed fixture files. Run with:
@@ -788,6 +859,19 @@ cargo bench -p oxideav-gif --bench encode
 cargo bench -p oxideav-gif --bench roundtrip
 cargo bench -p oxideav-gif --bench lzw
 ```
+
+`benches/registry.rs` times the framework path — demuxer + decoder
+and encoder + muxer through the registry, composited / full frames and
+layered — and prints the heap allocations and bytes requested by one
+run of each scenario (`cargo bench -p oxideav-gif --bench registry`).
+Apple M-series, 320×240 screen:
+
+| Scenario | Before layers | After |
+|---|---|---|
+| decode 8 frames, composited (default) | 483 µs, 136 allocations, 5 823 368 bytes | 490 µs (no change, p = 0.16), 139 allocations, 5 823 402 bytes — the three allocations are the demuxer's `background_color` pair, once per file |
+| decode 8 frames, `layers` | — | 344 µs, 171 allocations, 1 448 744 bytes |
+| encode + mux 4 full frames, no record (default) | 12.8 ms, 6 272 allocations, 54 001 547 bytes | 11.2 ms, 6 272 allocations, 54 001 555 bytes |
+| encode + mux 1 full frame + 3 layers of 160×120 | — | 1.97 ms, 2 887 allocations, 19 693 575 bytes |
 
 The first three harnesses together cover 14 scenarios spanning
 single-frame stills (320×240 / 64×64), multi-frame animations

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Layer carriage through the registry (OxideAV/oxideav-image #5). The `gif` decoder takes a `layers` option (`GifDecoderOptions`, `GifDecoder::with_layers`; declared as the codec's decoder option schema): instead of composited canvases it emits every graphic-rendering block as it is stored — a frame of the block's own size carrying an `image-layer` blob (`LayerRecord`: §20 Left / Top Position, own width / height, §23.c.iv disposal, blend *over*, canvas words `0` = the stream's Logical Screen). Animations come out `Rgba` (alpha 0 at the Transparency Index), a still in the layout the default decoder has for it, cut to the image. Off by default; the composited output is unchanged.
+- The `gif` encoder lists `image-layer` in `CodecCapabilities::embedded_blob_kinds` and writes a frame that carries the record as a sub-rectangle on the stream's canvas with the record's offset and disposal. A layer reaching outside the canvas is cut to it, one entirely outside becomes a single transparent pixel, blend *source* is written as *over* (GIF has no replace). The muxer keeps the rectangles, offsets and disposal methods of such packets; frames without a record are written as before.
+- `oxideav_gif::layer`: `LayerRecord` (28-byte wire form, `to_bytes` / `from_bytes`, `to_blob` / `from_frame`, `visible_rect`), `LayerBlend`, `LAYER_BLOB_KIND`.
+- Container metadata key `background_color` on the demuxer (`#rrggbbff`, the Global Color Table entry at the §18 Background Color Index) and on the muxer (written as the Background Color Index: the matching table entry, a new entry while the table has room, else the closest; a transparent colour or a file without a Global Color Table is left alone). `container::BACKGROUND_COLOR_KEY`, `LOOP_COUNT_KEY`.
+- `benches/registry.rs`: the demuxer + decoder and encoder + muxer through the registry, composited and layered, with per-run allocation counts.
+
+### Changed
+
+- **The `loop_count` container metadata key counts plays** (`0` = forever), the convention of the image gateway and of the other animated formats, on both the demuxer and the muxer. The NETSCAPE2.0 *Looping* field counts the repeats after the first pass, so a field of `n` is reported as `n + 1` and `n` plays are written as `n − 1`; one play writes no Looping block; a file without one reports no pair; counts past the 16-bit field saturate instead of being refused (`container::repeats_to_plays` / `plays_to_repeats`). Before, the key held the raw field. The `loop_count` encoder / muxer *option*, `GifFile::loop_count` and `ImageInfo::loop_count` are unchanged (the file's unit).
+- The muxer no longer rebuilds a multi-packet stream as inter-frame deltas when a packet's image is placed on part of the Logical Screen or states a disposal method: such packets are layers and are written as laid out. Streams of full-screen pictures without a disposal method (what the encoder writes for frames without a record) are optimised as before.
+
 ## [0.0.17](https://github.com/OxideAV/oxideav-gif/compare/v0.0.16...v0.0.17) - 2026-12-13
 
 ### Other
