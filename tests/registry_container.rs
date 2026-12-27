@@ -472,12 +472,15 @@ fn animation_packets_carry_delays_and_compose_like_decode_all() {
         assert_eq!(v.pts, packets[i].pts, "frame {i}");
     }
 
-    // Metadata: loop count + comments.
+    // Metadata: loop count (plays: the Looping field's 3 repeats + the
+    // first pass), background colour (Global Color Table entry 1) +
+    // comments.
     let demux = open(&ctx, &bytes);
     assert_eq!(
         demux.metadata(),
         &[
-            ("loop_count".to_string(), "3".to_string()),
+            ("loop_count".to_string(), "4".to_string()),
+            ("background_color".to_string(), "#ffffffff".to_string()),
             ("comment".to_string(), "made by the r472 test".to_string()),
             ("comment".to_string(), "the end".to_string()),
         ]

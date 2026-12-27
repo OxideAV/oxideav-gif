@@ -275,6 +275,125 @@ impl Compositor {
     }
 }
 
+/// One graphic-rendering block as it is stored: its own rectangle,
+/// not composited. See [`render_layer`].
+#[cfg_attr(not(feature = "registry"), allow(dead_code))]
+pub(crate) struct LayerPicture {
+    /// Column of the rectangle's left edge on the Logical Screen.
+    pub(crate) left: u16,
+    /// Row of the rectangle's top edge on the Logical Screen.
+    pub(crate) top: u16,
+    /// The rectangle, `width × height` straight RGBA: opaque where the
+    /// block paints, `[0, 0, 0, 0]` where it leaves the canvas alone
+    /// (the §23.c.viii Transparency Index).
+    pub(crate) pixels: RgbaCanvas,
+    /// The block's §23.c.iv Disposal Method ([`DisposalMethod::None`]
+    /// without a Graphic Control Extension).
+    pub(crate) disposal: DisposalMethod,
+}
+
+/// Render one block of `image` on its own rectangle instead of the
+/// Logical Screen: what [`Compositor::step`] would paint, before any
+/// compositing or disposal. Non-graphic blocks return `None`. The
+/// rectangle must fit the Logical Screen and every painted index its
+/// colour table, exactly as for [`Compositor::step`]. A block with a
+/// zero side (nothing to paint) comes out as one transparent pixel
+/// inside the screen, so the frame count and the timing stay those of
+/// the composited path.
+#[cfg_attr(not(feature = "registry"), allow(dead_code))]
+pub(crate) fn render_layer(image: &GifFile, block: &Block) -> Result<Option<LayerPicture>> {
+    let (rect, gce) = match block {
+        Block::Image(f) => (
+            Rect {
+                left: f.left,
+                top: f.top,
+                width: f.width,
+                height: f.height,
+            },
+            f.graphic_control.as_ref(),
+        ),
+        Block::PlainText {
+            params,
+            graphic_control,
+        } => (
+            Rect {
+                left: params.left,
+                top: params.top,
+                width: params.width,
+                height: params.height,
+            },
+            graphic_control.as_ref(),
+        ),
+        _ => return Ok(None),
+    };
+    check_rect_in_screen(image, &rect)?;
+    let disposal = gce.map(|g| g.disposal).unwrap_or(DisposalMethod::None);
+    if rect.width == 0 || rect.height == 0 {
+        return Ok(Some(LayerPicture {
+            left: rect.left.min(image.screen_width.saturating_sub(1)),
+            top: rect.top.min(image.screen_height.saturating_sub(1)),
+            pixels: RgbaCanvas::new(1, 1),
+            disposal,
+        }));
+    }
+    let mut pixels = RgbaCanvas::new(rect.width, rect.height);
+    match block {
+        Block::Image(f) => {
+            let palette: &[Rgb] = f
+                .local_palette
+                .as_deref()
+                .or(image.global_palette.as_deref())
+                .ok_or_else(|| {
+                    Error::InvalidData(
+                        "frame has no local palette and stream has no global palette".into(),
+                    )
+                })?;
+            let transparent_index = gce.and_then(|g| g.transparent_index);
+            if f.indices.len() != pixels.pixels.len() / 4 {
+                return Err(Error::InvalidData(format!(
+                    "frame raster holds {} indices, {}×{} needs {}",
+                    f.indices.len(),
+                    f.width,
+                    f.height,
+                    pixels.pixels.len() / 4
+                )));
+            }
+            let (texels, _) = pixels.pixels.as_chunks_mut::<4>();
+            for (dst, &idx) in texels.iter_mut().zip(&f.indices) {
+                if Some(idx) == transparent_index {
+                    continue;
+                }
+                let Some(&Rgb { r, g, b }) = palette.get(usize::from(idx)) else {
+                    return Err(Error::InvalidData(format!(
+                        "frame pixel index {idx} out of range for palette of {} entries",
+                        palette.len()
+                    )));
+                };
+                *dst = [r, g, b, 0xFF];
+            }
+        }
+        Block::PlainText { params, .. } => {
+            // §25.a — no Global Color Table, nothing to render.
+            if let Some(gct) = image.global_palette.as_deref() {
+                let at_origin = PlainText {
+                    left: 0,
+                    top: 0,
+                    ..params.clone()
+                };
+                let transparent_index = gce.and_then(|g| g.transparent_index);
+                render_plain_text(&mut pixels, &at_origin, gct, transparent_index);
+            }
+        }
+        _ => unreachable!("non-graphic blocks returned above"),
+    }
+    Ok(Some(LayerPicture {
+        left: rect.left,
+        top: rect.top,
+        pixels,
+        disposal,
+    }))
+}
+
 /// The composited canvas visible at a global playback offset, plus the
 /// loop pass and frame ordinal that produced it. Returned by
 /// [`compose_frame_at_global`].

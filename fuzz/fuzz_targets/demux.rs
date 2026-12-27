@@ -20,6 +20,13 @@
 //! `set_metadata(demux.metadata())` and must read back with the same
 //! pairs (and one more comment when one is added).
 //!
+//! Layers: the same packets go through a decoder opened with the
+//! `layers` option; every frame it emits carries a well-formed
+//! `image-layer` record whose size is the size of its plane and whose
+//! rectangle lies on the stream's canvas, the frame count is the
+//! composited decoder's, and the layers sent back through the encoder
+//! and the muxer give a file whose images sit where the records say.
+//!
 //! Contract: every call returns to its caller. A `panic!`, slice OOB,
 //! integer overflow in debug, or OOM abort is a finding. `Err` on any
 //! input is fine. The demuxer must never allocate the canvas eagerly,
@@ -100,11 +107,14 @@ fuzz_target!(|data: &[u8]| {
     let still = !container::is_animation_stream(&stream.params);
     let mut packets = Vec::new();
     let mut first_frame = None;
+    let mut composited = 0usize;
+    let mut all_decoded = true;
     while let Ok(pkt) = demux.next_packet() {
-        let _ = dec.send_packet(&pkt);
+        all_decoded &= dec.send_packet(&pkt).is_ok();
         loop {
             match dec.receive_frame() {
                 Ok(CoreFrame::Video(v)) => {
+                    composited += 1;
                     if still {
                         // The palette-alpha record is well formed and
                         // matches the Layer 1 palette.
@@ -137,6 +147,94 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = dec.flush();
     while dec.receive_frame().is_ok() {}
+
+    // Layers: the same packets, nothing composited.
+    let mut lparams = params.clone();
+    lparams.options.insert("layers", "true");
+    let mut ldec = ctx
+        .codecs
+        .first_decoder(&lparams)
+        .expect("the layers option is accepted");
+    let (cw, ch) = (
+        stream.params.width.unwrap_or(0),
+        stream.params.height.unwrap_or(0),
+    );
+    let bpp = match stream.params.pixel_format {
+        Some(PixelFormat::Pal8) => 1,
+        _ => 4,
+    };
+    let mut layers = Vec::new();
+    let mut all_layered = true;
+    for pkt in &packets {
+        all_layered &= ldec.send_packet(pkt).is_ok();
+        while let Ok(CoreFrame::Video(v)) = ldec.receive_frame() {
+            let record = oxideav_gif::LayerRecord::from_frame(&v)
+                .expect("the decoder's record parses")
+                .expect("every layer carries a record");
+            assert_eq!((record.canvas_width, record.canvas_height), (0, 0));
+            assert_eq!(
+                v.planes[0].data.len() as u64,
+                u64::from(record.width) * u64::from(record.height) * bpp
+            );
+            assert!(record.x >= 0 && record.y >= 0);
+            if cw > 0 && ch > 0 {
+                assert!(record.visible_rect(cw, ch).is_some(), "on the canvas");
+            }
+            layers.push(v);
+        }
+    }
+    if all_decoded && all_layered {
+        assert_eq!(layers.len(), composited, "one layer per composited frame");
+    }
+    // The layers back through the encoder and the muxer: the images of
+    // the written file sit where the records say.
+    if !layers.is_empty() && cw > 0 && ch > 0 {
+        let mut eparams = stream.params.clone();
+        eparams.options = Default::default();
+        if let Ok(mut enc) = ctx.codecs.first_encoder(&eparams) {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for v in &layers {
+                ok &= enc.send_frame(&CoreFrame::Video(v.clone())).is_ok();
+                if let Ok(p) = enc.receive_packet() {
+                    out.push(p);
+                }
+            }
+            if ok && out.len() == layers.len() {
+                let mut ostream = stream.clone();
+                ostream.params = enc.output_params().clone();
+                let buf = SharedBuf::default();
+                let sink: Box<dyn oxideav_core::WriteSeek> = Box::new(buf.clone());
+                let mut mux = container::open_muxer(sink, std::slice::from_ref(&ostream))
+                    .expect("the encoder's stream muxes");
+                mux.write_header().expect("header");
+                for p in &out {
+                    mux.write_packet(p).expect("an encoder packet is accepted");
+                }
+                mux.write_trailer().expect("layer packets merge");
+                let file = oxideav_gif::parse(&buf.bytes()).expect("the written file parses");
+                assert_eq!(file.frames().count(), layers.len());
+                // Full-canvas frames without a disposal method are plain
+                // pictures to the muxer, which may store them as deltas;
+                // anything else is written where its record says.
+                let placed = layers.iter().any(|v| {
+                    let r = oxideav_gif::LayerRecord::from_frame(v).unwrap().unwrap();
+                    (r.x, r.y, r.width, r.height) != (0, 0, cw, ch)
+                        || r.dispose != oxideav_gif::DisposalMethod::None
+                });
+                for (f, v) in file.frames().zip(&layers).filter(|_| placed) {
+                    let r = oxideav_gif::LayerRecord::from_frame(v).unwrap().unwrap();
+                    let (l, t, w, h) = r.visible_rect(cw, ch).expect("on the canvas");
+                    assert_eq!(
+                        (u32::from(f.left), u32::from(f.top), u32::from(f.width), u32::from(f.height)),
+                        (l, t, w, h)
+                    );
+                    let disposal = f.graphic_control.map(|g| g.disposal).unwrap_or_default();
+                    assert_eq!(disposal, r.dispose);
+                }
+            }
+        }
+    }
 
     // Re-encode the first decoded frame with the stream's blobs: a
     // packet the encoder accepts must parse and demux with those blobs.

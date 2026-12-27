@@ -57,6 +57,15 @@ the framework opens and writes GIF files through the registry;
 convert between the two worlds. The trait-side [`GifDecoder`] /
 [`GifEncoder`] call the standalone functions ([`decode`],
 [`decode_all`], [`encode`]) and the §23 compositor.
+
+An animation's layers travel through the registry as well: with the
+decoder option `layers` ([`GifDecoderOptions`]) every graphic-rendering
+block comes out as it is stored, with the `image-layer` record
+([`LayerRecord`], module [`layer`]: offset, own size, disposal, blend),
+and the encoder writes frames that carry the record as sub-rectangles
+of the stream's canvas. The loop count (`loop_count`, in plays) and the
+background colour (`background_color`) are container metadata on the
+demuxer and the muxer ([`container`]).
 "#
 )]
 #![cfg_attr(
@@ -191,6 +200,7 @@ pub mod font;
 pub mod image;
 #[doc(hidden)]
 pub mod interlace;
+pub mod layer;
 #[doc(hidden)]
 pub mod lzw;
 mod nearest;
@@ -210,6 +220,7 @@ pub use api::{
     probe,
 };
 pub use error::{Error, GifError, Result};
+pub use layer::{LAYER_BLOB_KIND, LayerBlend, LayerRecord};
 pub use options::DecodeOptions;
 pub use types::{
     ColorInfo, ColorRange, Frame, GifImage, GifPixelFormat, ImageInfo, Metadata, Palette,
@@ -247,8 +258,9 @@ pub use quantize::{
 pub use registry::__oxideav_entry;
 #[cfg(feature = "registry")]
 pub use registry::{
-    ACCEPTED_PIXEL_FORMATS, CODEC_ID_STR, COMMENT_BLOB_KIND, GifDecoder, GifEncoder, blobs_to_gif,
-    comment_blob, comment_blob_kind, effective_blobs, from_color_signal, make_decoder,
-    make_encoder, metadata_blobs, palette_alpha_record, palette_from_frame, quality_to_max_colors,
-    register, register_codecs, register_containers, to_color_signal, to_core_pixel_format,
+    ACCEPTED_PIXEL_FORMATS, CODEC_ID_STR, COMMENT_BLOB_KIND, GifDecoder, GifDecoderOptions,
+    GifEncoder, blobs_to_gif, comment_blob, comment_blob_kind, effective_blobs, from_color_signal,
+    make_decoder, make_encoder, metadata_blobs, palette_alpha_record, palette_from_frame,
+    quality_to_max_colors, register, register_codecs, register_containers, to_color_signal,
+    to_core_pixel_format,
 };

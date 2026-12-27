@@ -127,16 +127,20 @@ fn encoder_packets(
 }
 
 #[test]
-fn muxer_carries_comment_and_loop_count_only() {
+fn muxer_carries_comment_loop_count_and_background_only() {
     let ctx = ctx();
     let (stream, _) = encoder_packets(&ctx, &params(4, 2, Vec::new()), 1);
     let (_, mux) = open_mux(&stream);
     assert!(mux.carries_metadata_key("comment"));
     assert!(mux.carries_metadata_key("loop_count"));
+    assert!(mux.carries_metadata_key("background_color"));
     for k in ["title", "artist", "copyright", "date", "description", ""] {
         assert!(!mux.carries_metadata_key(k), "{k}");
     }
-    assert_eq!(container::METADATA_KEYS, ["comment", "loop_count"]);
+    assert_eq!(
+        container::METADATA_KEYS,
+        ["comment", "loop_count", "background_color"]
+    );
 }
 
 #[test]
@@ -189,11 +193,17 @@ fn animation_comments_and_loop_count_round_trip() {
     let meta = pairs(&[("comment", "anim"), ("loop_count", "3")]);
     let bytes = mux_with(&stream, &packets, &meta);
     let demux = open(&ctx, &bytes);
-    assert_eq!(
-        demux.metadata(),
-        pairs(&[("loop_count", "3"), ("comment", "anim")])
-    );
-    assert_eq!(parse(&bytes).unwrap().frames().count(), 3);
+    let got: Vec<_> = demux
+        .metadata()
+        .iter()
+        .filter(|(k, _)| k != "background_color")
+        .cloned()
+        .collect();
+    assert_eq!(got, pairs(&[("loop_count", "3"), ("comment", "anim")]));
+    // Three plays are two repeats in the file.
+    let file = parse(&bytes).unwrap();
+    assert_eq!(file.loop_count(), Some(2));
+    assert_eq!(file.frames().count(), 3);
 }
 
 #[test]
@@ -204,7 +214,7 @@ fn loop_count_pair_replaces_the_option_and_the_packets_block() {
     let (stream, packets) = encoder_packets(&ctx, &params(4, 2, Vec::new()), 2);
     let bytes = mux_with(&stream, &packets, &pairs(&[("loop_count", "65535")]));
     let file = parse(&bytes).unwrap();
-    assert_eq!(file.loop_count(), Some(65535));
+    assert_eq!(file.loop_count(), Some(65534), "plays - 1 repeats");
     let loops = file
         .application_extensions()
         .filter(|a| oxideav_gif::app_ext::LoopControl::from_application(a).is_some())
@@ -218,14 +228,48 @@ fn loop_count_pair_replaces_the_option_and_the_packets_block() {
 
     // A single packet takes the pair too.
     let bytes = mux_with(&stream, &packets[..1], &pairs(&[("loop_count", "7")]));
-    assert_eq!(parse(&bytes).unwrap().loop_count(), Some(7));
+    assert_eq!(parse(&bytes).unwrap().loop_count(), Some(6));
+}
+
+/// The key counts plays (`0` = forever); the NETSCAPE2.0 field counts
+/// the repeats after the first pass.
+#[test]
+fn loop_count_is_plays_on_both_sides() {
+    let ctx = ctx();
+    let (stream, packets) = encoder_packets(&ctx, &params(4, 2, Vec::new()), 2);
+    // (plays handed to the muxer, Looping field written, plays read back)
+    for (plays, field, back) in [
+        ("0", Some(0u16), Some("0")),
+        ("1", None, None),
+        ("2", Some(1), Some("2")),
+        ("5", Some(4), Some("5")),
+        ("65536", Some(65535), Some("65536")),
+        // Past the 16-bit field: the most the file can state.
+        ("65537", Some(65535), Some("65536")),
+        ("4294967295", Some(65535), Some("65536")),
+    ] {
+        let bytes = mux_with(&stream, &packets, &pairs(&[("loop_count", plays)]));
+        assert_eq!(parse(&bytes).unwrap().loop_count(), field, "{plays} plays");
+        let demux = open(&ctx, &bytes);
+        assert_eq!(
+            values(demux.metadata(), "loop_count").first().copied(),
+            back,
+            "{plays} plays"
+        );
+    }
+    assert_eq!(container::repeats_to_plays(0), 0);
+    assert_eq!(container::repeats_to_plays(1), 2);
+    assert_eq!(container::repeats_to_plays(65535), 65536);
+    assert_eq!(container::plays_to_repeats(0), Some(0));
+    assert_eq!(container::plays_to_repeats(1), None);
+    assert_eq!(container::plays_to_repeats(2), Some(1));
 }
 
 #[test]
 fn bad_loop_count_is_invalid_data() {
     let ctx = ctx();
     let (stream, _) = encoder_packets(&ctx, &params(4, 2, Vec::new()), 1);
-    for v in ["65536", "-2", "forever", ""] {
+    for v in ["-2", "forever", "", "1.5", "0x10"] {
         let (_, mut mux) = open_mux(&stream);
         let err = mux.set_metadata(&pairs(&[("loop_count", v)])).unwrap_err();
         assert!(matches!(err, CoreError::InvalidData(_)), "{v}: {err:?}");
@@ -405,7 +449,9 @@ fn remux_keeps_repeated_comments_and_a_matching_loop_block() {
     assert_eq!(
         meta,
         pairs(&[
-            ("loop_count", "9"),
+            // 9 repeats in the file = 10 plays.
+            ("loop_count", "10"),
+            ("background_color", "#000000ff"),
             ("comment", "again"),
             ("comment", "again")
         ])

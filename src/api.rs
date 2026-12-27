@@ -480,6 +480,24 @@ pub(crate) fn first_frame_native(file: &GifFile) -> Result<(PixelFormat, Option<
 
 /// Compose the first §20 image of `file` onto the Logical Screen.
 fn first_frame_image(file: &GifFile, opts: &DecodeOptions) -> Result<GifImage> {
+    first_frame_picture(file, opts, false)
+}
+
+/// The first §20 image of `file` as it is stored: its own `width ×
+/// height` rectangle, not placed on the Logical Screen, in the layout
+/// (and, for `Pal8`, with the palette) [`first_frame_native`] reports
+/// for the file — what the framework decoder emits for a still when it
+/// hands out layers. A stored image with a zero side comes out as one
+/// transparent pixel.
+#[cfg_attr(not(feature = "registry"), allow(dead_code))]
+pub(crate) fn first_frame_layer(file: &GifFile, opts: &DecodeOptions) -> Result<GifImage> {
+    first_frame_picture(file, opts, true)
+}
+
+/// [`first_frame_image`] (`layer = false`) / [`first_frame_layer`]
+/// (`layer = true`): the same picture on the Logical Screen or on its
+/// own rectangle.
+fn first_frame_picture(file: &GifFile, opts: &DecodeOptions, layer: bool) -> Result<GifImage> {
     let f = file
         .frames()
         .next()
@@ -501,6 +519,13 @@ fn first_frame_image(file: &GifFile, opts: &DecodeOptions) -> Result<GifImage> {
             f.left, f.top, f.width, f.height, file.screen_width, file.screen_height
         )));
     }
+    // The canvas the picture is laid out on: the Logical Screen, or —
+    // for a layer — the image's own rectangle (at least one pixel).
+    let (sw, sh, fl, ft) = if layer {
+        (fw.max(1), fh.max(1), 0, 0)
+    } else {
+        (sw, sh, fl, ft)
+    };
     if f.indices.len() != fw * fh {
         return Err(Error::invalid(format!(
             "frame raster holds {} indices, {}×{} needs {}",
@@ -522,7 +547,7 @@ fn first_frame_image(file: &GifFile, opts: &DecodeOptions) -> Result<GifImage> {
         )));
     }
     let metadata = file.metadata();
-    let (width, height) = (u32::from(file.screen_width), u32::from(file.screen_height));
+    let (width, height) = (sw as u32, sh as u32);
 
     match FirstFrameLayout::of(file, f) {
         FirstFrameLayout::Pal8 {

@@ -43,7 +43,8 @@ use crate::app_ext::{
 };
 use crate::encoder::{ColorTableMode, EncodeOptions, LzwStrategy};
 use crate::error::GifError;
-use crate::image::{Application, Block, GifFile, Version};
+use crate::image::{Application, Block, DisposalMethod, GifFile, GraphicControl, Version};
+use crate::layer::LayerRecord;
 use crate::quantize::{ColorMetric, Dither, PaletteMethod};
 use crate::types::{ColorInfo, ColorRange, GifImage, GifPixelFormat, Metadata, Palette};
 
@@ -521,6 +522,18 @@ impl GifImage {
             .height
             .ok_or_else(|| GifError::invalid("GIF: missing height"))?;
         let pf = params.pixel_format.unwrap_or(PixelFormat::Rgba);
+        Self::from_video_frame_sized(frame, width, height, pf)
+    }
+
+    /// [`from_video_frame`](Self::from_video_frame) for a frame whose
+    /// planes hold `width × height` pixels of `pf` (a layer: its own
+    /// size, not the stream's).
+    fn from_video_frame_sized(
+        frame: &VideoFrame,
+        width: u32,
+        height: u32,
+        pf: PixelFormat,
+    ) -> crate::Result<Self> {
         if !ACCEPTED_PIXEL_FORMATS.contains(&pf) {
             return Err(unsupported_layout(pf));
         }
@@ -989,12 +1002,17 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         .with_lossless(true)
         .with_intra_only(true)
         .with_max_size(65535, 65535)
-        .with_pixel_formats(ACCEPTED_PIXEL_FORMATS.to_vec());
+        .with_pixel_formats(ACCEPTED_PIXEL_FORMATS.to_vec())
+        // The encoder writes a frame's layer record (offset, own size,
+        // disposal) into the §20 Image Descriptor and the §23 Graphic
+        // Control Extension — see `GifEncoder`.
+        .with_embedded_blob_kind(LayerRecord::kind());
     reg.register(
         CodecInfo::new(CodecId::new(CODEC_ID_STR))
             .capabilities(caps)
             .decoder(make_decoder)
-            .encoder(make_encoder),
+            .encoder(make_encoder)
+            .decoder_options::<GifDecoderOptions>(),
     );
 }
 
@@ -1024,9 +1042,74 @@ oxideav_core::register!("gif", register);
 /// registry and called by the framework when a `gif` packet stream
 /// needs decoding. `params.extradata` selects the packetisation (see
 /// [`GifDecoder::from_params`]); `params.limits` tighten the decode
-/// limits.
+/// limits; the `layers` option of `params.options`
+/// ([`GifDecoderOptions`]) selects layered output. Every other option
+/// key is ignored, as before; a `layers` value that is not a boolean is
+/// [`CoreError::InvalidData`].
 pub fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
-    Ok(Box::new(GifDecoder::from_params(params)))
+    let options = GifDecoderOptions::from_params(params)?;
+    Ok(Box::new(
+        GifDecoder::from_params(params).with_layers(options.layers),
+    ))
+}
+
+/// The `gif` decoder's options (`CodecParameters::options`).
+///
+/// | key | type | default | meaning |
+/// |---|---|---|---|
+/// | `layers` | bool | `false` | Emit every graphic-rendering block as it is stored — its own rectangle, with the `image-layer` record ([`LayerRecord`]) — instead of the composited Logical Screen. See [`GifDecoder`]. |
+///
+/// `#[non_exhaustive]`: build it with [`new`](Self::new) and the
+/// `with_*` builders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GifDecoderOptions {
+    /// Emit layers instead of composited canvases.
+    pub layers: bool,
+}
+
+impl GifDecoderOptions {
+    /// The defaults: composited output.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set layered output.
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
+    }
+
+    /// The options `params.options` carry. Only the keys of this
+    /// schema are read: a stream's parameters may hold options meant
+    /// for another stage, and the decoder has always ignored them.
+    pub fn from_params(params: &CodecParameters) -> CoreResult<Self> {
+        let mut own = oxideav_core::CodecOptions::new();
+        for field in Self::SCHEMA {
+            if let Some(v) = params.options.get(field.name) {
+                own.insert(field.name, v);
+            }
+        }
+        parse_options::<Self>(&own)
+    }
+}
+
+impl CodecOptionsStruct for GifDecoderOptions {
+    const SCHEMA: &'static [OptionField] = &[OptionField {
+        name: "layers",
+        kind: OptionKind::Bool,
+        default: OptionValue::Bool(false),
+        help: "Emit each graphic block as stored (its own rectangle, with \
+               the `image-layer` record: offset, size, disposal, blend) \
+               instead of the composited logical screen.",
+    }];
+    fn apply(&mut self, key: &str, v: &OptionValue) -> CoreResult<()> {
+        match key {
+            "layers" => self.layers = v.as_bool()?,
+            _ => unreachable!("guarded by SCHEMA"),
+        }
+        Ok(())
+    }
 }
 
 /// Factory for the `Encoder` trait impl. `params.width` / `height`
@@ -1105,6 +1188,27 @@ enum Packetisation {
 /// `pts` is the packet's `pts` when it has one (the demuxer's
 /// cumulative delay), else the frame ordinal within the packet.
 ///
+/// # Layers
+///
+/// With the `layers` option ([`GifDecoderOptions`], or
+/// [`with_layers`](Self::with_layers)) nothing is composited: every
+/// graphic-rendering block comes out as it is stored, a frame of the
+/// block's own `width × height` carrying an `image-layer` blob
+/// ([`LayerRecord`]) with its §20 Left / Top Position, its size, its
+/// §23.c.iv Disposal Method and blending *over*; the record's canvas
+/// words are `0` — the canvas is the stream's `width × height` (the
+/// §18 Logical Screen). The pixel layout is the stream's, unchanged:
+///
+/// * an animation's layers are `Rgba` — opaque where the block paints,
+///   `[0, 0, 0, 0]` at its §23.c.viii Transparency Index (a §25 Plain
+///   Text block is its rendered text grid);
+/// * a still's single layer is the layout [`crate::decode`] has for the
+///   file (`Pal8` with the same palette and palette-alpha record, or
+///   `Rgba`), cut to the image's rectangle.
+///
+/// A block with a zero side is one transparent pixel inside the screen.
+/// The frame count, order and `pts` are those of the composited path.
+///
 /// Drained, `receive_frame` returns [`CoreError::NeedMore`] until
 /// [`Decoder::flush`] has been called, then [`CoreError::Eof`].
 pub struct GifDecoder {
@@ -1112,6 +1216,11 @@ pub struct GifDecoder {
     queued: std::collections::VecDeque<CoreFrame>,
     opts: crate::DecodeOptions,
     mode: Packetisation,
+    /// Emit layers (see the type docs) instead of composited canvases.
+    layers: bool,
+    /// Layered animation packets: the first packet's Logical Screen,
+    /// which every later packet must share.
+    layer_canvas: Option<(u16, u16)>,
     eof: bool,
 }
 
@@ -1124,15 +1233,27 @@ impl GifDecoder {
             queued: std::collections::VecDeque::new(),
             opts: crate::DecodeOptions::default(),
             mode: Packetisation::WholeStream,
+            layers: false,
+            layer_canvas: None,
             eof: false,
         }
+    }
+
+    /// Emit layers instead of composited canvases (see the type docs);
+    /// `false`, the default, is the composited output.
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
     }
 
     /// A decoder for the stream `params` describe: the
     /// [`crate::container`] `extradata` record selects whole-stream or
     /// per-frame animation packets, and `params.limits`
     /// (`max_pixels_per_frame`, `max_alloc_bytes_per_frame`) tighten the
-    /// [`crate::DecodeOptions`] limits (never loosen them).
+    /// [`crate::DecodeOptions`] limits (never loosen them). The
+    /// `layers` option is read by [`make_decoder`] (which reports a
+    /// malformed value); here a well-formed one is honoured and
+    /// anything else leaves the composited output.
     pub fn from_params(params: &CodecParameters) -> Self {
         let mut dec = Self::new();
         let limits = &params.limits;
@@ -1153,7 +1274,96 @@ impl GifDecoder {
         if crate::container::is_animation_stream(params) {
             dec.mode = Packetisation::AnimationPackets { compositor: None };
         }
+        if !params.options.is_empty() {
+            dec.layers = GifDecoderOptions::from_params(params).is_ok_and(|o| o.layers);
+        }
         dec
+    }
+
+    /// Layered output: every graphic-rendering block of the packet's
+    /// `<GIF Data Stream>` as it is stored, with its layer record.
+    fn decode_layers(&mut self, packet: &Packet) -> CoreResult<()> {
+        let file = crate::parse_with(&packet.data, &self.opts)?;
+        let screen = (file.screen_width, file.screen_height);
+        let split = matches!(self.mode, Packetisation::AnimationPackets { .. });
+        if split {
+            // One canvas for the whole stream, as in the composited path.
+            match self.layer_canvas {
+                None => self.layer_canvas = Some(screen),
+                Some(canvas) if canvas != screen => {
+                    return Err(CoreError::invalid(format!(
+                        "gif: packet is a {}×{} logical screen, the stream's canvas is {}×{}",
+                        screen.0, screen.1, canvas.0, canvas.1
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let still =
+            !split && file.graphic_rendering_block_count() == 1 && file.frames().count() == 1;
+        if still {
+            // The native layout of the still, cut to the image.
+            let f = file.frames().next().expect("one image was counted");
+            let record = LayerRecord::new(
+                i32::from(f.left.min(screen.0.saturating_sub(1))),
+                i32::from(f.top.min(screen.1.saturating_sub(1))),
+                u32::from(f.width.max(1)),
+                u32::from(f.height.max(1)),
+            )
+            .with_dispose(
+                f.graphic_control
+                    .map_or(DisposalMethod::None, |g| g.disposal),
+            );
+            let image = crate::api::first_frame_layer(&file, &self.opts)?;
+            let mut frame = image_into_video_frame(image, packet.pts.or(Some(0)));
+            frame.push_blob(record.to_blob());
+            self.queued.push_back(CoreFrame::Video(frame));
+            return Ok(());
+        }
+        let mut idx = 0usize;
+        for block in &file.blocks {
+            let (w, h) = match block {
+                Block::Image(f) => (f.width, f.height),
+                Block::PlainText { params, .. } => (params.width, params.height),
+                _ => continue,
+            };
+            self.opts.check_bytes(u64::from(w) * u64::from(h) * 4)?;
+            let Some(layer) = crate::compose::render_layer(&file, block)? else {
+                continue;
+            };
+            let record = LayerRecord::new(
+                i32::from(layer.left),
+                i32::from(layer.top),
+                u32::from(layer.pixels.width),
+                u32::from(layer.pixels.height),
+            )
+            .with_dispose(layer.disposal);
+            let pts = if split {
+                packet.pts
+            } else {
+                match packet.pts {
+                    Some(p) if idx == 0 => Some(p),
+                    Some(_) => None,
+                    None => Some(idx as i64),
+                }
+            };
+            idx += 1;
+            let mut frame = VideoFrame {
+                pts,
+                planes: vec![VideoPlane {
+                    stride: usize::from(layer.pixels.width) * 4,
+                    data: layer.pixels.pixels,
+                }],
+            };
+            frame.set_blobs(vec![record.to_blob()]);
+            self.queued.push_back(CoreFrame::Video(frame));
+        }
+        if idx == 0 && !split {
+            return Err(CoreError::invalid(
+                "GIF: stream contains no graphic-rendering block",
+            ));
+        }
+        Ok(())
     }
 
     /// Whole-stream path: one packet = one complete file.
@@ -1232,6 +1442,9 @@ impl Decoder for GifDecoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> CoreResult<()> {
+        if self.layers {
+            return self.decode_layers(packet);
+        }
         match self.mode {
             Packetisation::WholeStream => self.decode_whole_stream(packet),
             Packetisation::AnimationPackets { .. } => self.decode_animation_packet(packet),
@@ -1254,6 +1467,7 @@ impl Decoder for GifDecoder {
     fn reset(&mut self) -> CoreResult<()> {
         self.queued.clear();
         self.eof = false;
+        self.layer_canvas = None;
         if let Packetisation::AnimationPackets { compositor } = &mut self.mode {
             *compositor = None;
         }
@@ -1285,6 +1499,33 @@ impl Decoder for GifDecoder {
 /// folded onto it (GIF has one transparent index per image); entries
 /// at or above the threshold are written opaque. No record = every
 /// entry opaque, no Graphic Control Extension.
+///
+/// # Layers
+///
+/// The encoder lists the `image-layer` blob kind among its
+/// `CodecCapabilities::embedded_blob_kinds`. A frame that carries the
+/// record ([`LayerRecord`]) is a layer of the stream's canvas: its
+/// planes hold the record's `width × height` (not the stream's), and
+/// its packet is a `<GIF Data Stream>` whose §18 Logical Screen is the
+/// stream's `width × height` and whose single image sits at the
+/// record's offset with the record's disposal. The [`crate::container`]
+/// muxer writes such packets as they are; only a stream in which every
+/// frame covers the canvas and leaves the disposal unspecified — plain
+/// pictures, record or not — is rebuilt as inter-frame deltas showing
+/// the same screens (the `optimize_animation` option, on by default).
+/// A frame without the record is a full picture, as before. What GIF cannot store is mapped to the nearest it can:
+///
+/// | record | written |
+/// |---|---|
+/// | offset, size inside the canvas | §20 Left / Top Position, Width / Height |
+/// | a layer reaching outside the canvas (negative offset included) | cut to the canvas (§20 requires the image to fit the Logical Screen) |
+/// | a layer entirely outside the canvas | one transparent pixel at the nearest canvas position (keeps the frame and its delay) |
+/// | disposal unspecified / none / background / previous | §23.c.iv Disposal Method 0 / 1 / 2 / 3 |
+/// | blending over | as stored: pixels with alpha below [`crate::quantize::ALPHA_OPAQUE_THRESHOLD`] take the §23.c.viii Transparency Index and leave the canvas alone |
+/// | blending source | written as *over* — GIF has no replace: identical when the layer has no transparent pixel or covers only transparent canvas ([`crate::LayerBlend::Source`]) |
+/// | non-zero canvas words | must equal the stream's `width × height` (`InvalidData` otherwise) |
+///
+/// A blob of the kind that does not parse is `InvalidData`.
 pub struct GifEncoder {
     /// The stream as the caller described it: the input layout the
     /// frames arrive in, the options, the stream-level blobs.
@@ -1294,6 +1535,119 @@ pub struct GifEncoder {
     opts: EncodeOptions,
     pending: std::collections::VecDeque<Packet>,
     flushed: bool,
+}
+
+/// Where a frame that carries a layer record goes in its packet's
+/// `<GIF Data Stream>`: the Logical Screen (the stream's canvas) and
+/// the part of the picture that lies on it.
+struct LayerPlacement {
+    record: LayerRecord,
+    /// The Logical Screen.
+    canvas: (u16, u16),
+    /// The picture's visible part, `(left, top, width, height)` on the
+    /// canvas; `None` when it lies entirely outside.
+    visible: Option<(u16, u16, u16, u16)>,
+}
+
+impl LayerPlacement {
+    /// Resolve `record` against the stream `params` describe: the
+    /// canvas is the stream's `width × height`, which non-zero canvas
+    /// words of the record must repeat.
+    fn of(record: &LayerRecord, params: &CodecParameters) -> CoreResult<Self> {
+        let (Some(cw), Some(ch)) = (params.width, params.height) else {
+            return Err(CoreError::invalid(
+                "gif encoder: a layer needs the stream's width/height (the canvas)",
+            ));
+        };
+        let stated = (record.canvas_width, record.canvas_height);
+        if (stated.0 != 0 && stated.0 != cw) || (stated.1 != 0 && stated.1 != ch) {
+            return Err(CoreError::invalid(format!(
+                "gif encoder: layer record names a {}×{} canvas, the stream is {cw}×{ch}",
+                stated.0, stated.1
+            )));
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(cw), u16::try_from(ch)) else {
+            return Err(CoreError::unsupported(format!(
+                "GIF: {cw}x{ch} exceeds the 65535x65535 wire limit"
+            )));
+        };
+        if w16 == 0 || h16 == 0 {
+            return Err(CoreError::invalid(
+                "gif encoder: width/height must be in 1..=65535",
+            ));
+        }
+        // The visible part fits the 16-bit canvas, so it fits `u16`.
+        let visible = record
+            .visible_rect(cw, ch)
+            .map(|(l, t, w, h)| (l as u16, t as u16, w as u16, h as u16));
+        Ok(Self {
+            record: *record,
+            canvas: (w16, h16),
+            visible,
+        })
+    }
+
+    /// `image` (the whole layer, tightly packed) cut to its visible
+    /// part. A layer entirely off the canvas becomes one transparent
+    /// pixel: GIF has no empty image, and the frame keeps its place in
+    /// the animation's timing.
+    fn cut(&self, image: GifImage) -> crate::Result<GifImage> {
+        let Some((left, top, width, height)) = self.visible else {
+            return GifImage::from_rgba8(1, 1, vec![0, 0, 0, 0]);
+        };
+        let (width, height) = (u32::from(width), u32::from(height));
+        if (width, height) == (image.width, image.height) {
+            return Ok(image);
+        }
+        // The first visible column / row inside the picture.
+        let skip_x = (i64::from(left) - i64::from(self.record.x)) as usize;
+        let skip_y = (i64::from(top) - i64::from(self.record.y)) as usize;
+        let bpp = image.bytes_per_pixel();
+        let stride = image.stride();
+        let src = image.as_bytes().unwrap_or(&[]);
+        let row = width as usize * bpp;
+        let mut data = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            let at = (skip_y + y) * stride + skip_x * bpp;
+            data.extend_from_slice(&src[at..at + row]);
+        }
+        let mut cut = GifImage::packed(width, height, image.format, row, data)?;
+        cut.palette = image.palette;
+        cut.color = image.color;
+        Ok(cut)
+    }
+
+    /// Give the single-image `file` built from the cut picture its
+    /// Logical Screen, its §20 Left / Top Position and its §23.c.iv
+    /// Disposal Method.
+    fn apply(&self, file: &mut GifFile) {
+        (file.screen_width, file.screen_height) = self.canvas;
+        let (left, top) = match self.visible {
+            Some((left, top, _, _)) => (left, top),
+            // The stand-in pixel: the canvas pixel nearest the layer.
+            None => (
+                self.record.x.clamp(0, i32::from(self.canvas.0) - 1) as u16,
+                self.record.y.clamp(0, i32::from(self.canvas.1) - 1) as u16,
+            ),
+        };
+        let disposal = self.record.dispose;
+        for f in file.frames_mut() {
+            (f.left, f.top) = (left, top);
+            match &mut f.graphic_control {
+                Some(g) => g.disposal = disposal,
+                None if disposal != DisposalMethod::None => {
+                    f.graphic_control = Some(GraphicControl {
+                        disposal,
+                        user_input: false,
+                        transparent_index: None,
+                        delay_centis: 0,
+                    });
+                }
+                None => {}
+            }
+        }
+        file.upgrade_version_if_needed();
+    }
 }
 
 impl GifEncoder {
@@ -1331,7 +1685,22 @@ impl Encoder for GifEncoder {
             CoreFrame::Video(v) => v,
             _ => return Err(CoreError::invalid("gif encoder: expected Frame::Video")),
         };
-        let mut image = GifImage::from_video_frame(video, &self.input_params)?;
+        // The frame's blob record, read once: the layer record, if any,
+        // and the metadata below.
+        let frame_blobs = video.blobs();
+        let layer = match LayerRecord::from_blobs(&frame_blobs)? {
+            Some(record) => Some(LayerPlacement::of(&record, &self.input_params)?),
+            None => None,
+        };
+        let mut image = match &layer {
+            None => GifImage::from_video_frame(video, &self.input_params)?,
+            Some(place) => place.cut(GifImage::from_video_frame_sized(
+                video,
+                place.record.width,
+                place.record.height,
+                self.input_params.pixel_format.unwrap_or(PixelFormat::Rgba),
+            )?)?,
+        };
         if image.width == 0 || image.height == 0 {
             return Err(CoreError::invalid(
                 "gif encoder: width/height must be in 1..=65535",
@@ -1343,14 +1712,17 @@ impl Encoder for GifEncoder {
         // packet is a complete file, so every packet carries them; the
         // muxer keeps one copy when it merges).
         let comments = if self.opts.embed_metadata {
-            let blobs = effective_blobs(&self.input_params.blobs, &video.blobs());
+            let blobs = effective_blobs(&self.input_params.blobs, &frame_blobs);
             let (meta, comments) = blobs_to_gif(&blobs);
             image.metadata = meta;
             comments
         } else {
             Vec::new()
         };
-        let file = crate::api::file_from_image_with_blocks(&image, &self.opts, comments)?;
+        let mut file = crate::api::file_from_image_with_blocks(&image, &self.opts, comments)?;
+        if let Some(place) = &layer {
+            place.apply(&mut file);
+        }
         let bytes = crate::encode_file_with(&file, &self.opts)?;
         let mut pkt = Packet::new(0u32, TimeBase::new(1, 1), bytes);
         pkt.pts = video.pts;

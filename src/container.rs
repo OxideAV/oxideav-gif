@@ -33,15 +33,36 @@
 //!   trailing blocks ride the last packet) and a §27 Trailer. Every
 //!   byte of the file lands in exactly one packet.
 //!
-//! [`Demuxer::metadata`] carries `("loop_count", n)` from the
-//! NETSCAPE2.0 / ANIMEXTS1.0 *Looping* sub-block and one
-//! `("comment", text)` per §24 Comment Extension (lossy UTF-8).
-//! [`Muxer::set_metadata`] takes the same two keys back
+//! [`Demuxer::metadata`] carries `("loop_count", plays)` from the
+//! NETSCAPE2.0 / ANIMEXTS1.0 *Looping* sub-block, `("background_color",
+//! "#rrggbbff")` — the Global Color Table entry at the §18.c.vii
+//! Background Color Index, when the file has a table and the index is
+//! inside it — and one `("comment", text)` per §24 Comment Extension
+//! (lossy UTF-8). [`Muxer::set_metadata`] takes the same three keys back
 //! ([`METADATA_KEYS`]): each `comment` pair becomes one Comment
 //! Extension ahead of the first image (§24.e.ii; a comment some packet
 //! or `gif-comment` blob already carries with the same text is written
-//! once, the blob lending its raw bytes), and `loop_count` replaces the
-//! Looping block (`-1` = none). GIF has no field for any other key —
+//! once, the blob lending its raw bytes), `loop_count` replaces the
+//! Looping block and `background_color` selects the Background Color
+//! Index (see [`Muxer::set_metadata`] on the muxer for what GIF cannot
+//! state).
+//!
+//! `loop_count` counts **plays**, `0` = forever — the unit the image
+//! gateway (`oxideav-image`, *Layers* in its `ENGINEERING.md`) and the
+//! other animated formats use. The *Looping* field itself counts the
+//! repeats after the first pass, so the two differ by one
+//! ([`repeats_to_plays`] / [`plays_to_repeats`]):
+//!
+//! | file | `loop_count` metadata |
+//! |---|---|
+//! | no Looping block (plays once) | key absent on read; `1` (or `-1`) writes no block |
+//! | field `0` (forever) | `0` |
+//! | field `n` (`n` repeats) | `n + 1` |
+//!
+//! The `loop_count` *option* of the `gif` encoder's schema, which the
+//! muxer reads from its stream parameters, is unchanged and stays in
+//! the file's unit (`0` forever, `n` repeats, `-1` no block). GIF has
+//! no field for any other key —
 //! `title`, `artist`, `copyright`, … are dropped, never folded into a
 //! comment, and [`Muxer::carries_metadata_key`] answers `false`.
 //!
@@ -96,8 +117,14 @@
 //! for this demuxer's animation packets only when the option is set, so
 //! a file without a Looping block remuxes without one). The
 //! disposal method of each frame is whatever its packet's GCE says —
-//! the `gif` encoder writes none, so full-canvas opaque frames compose
-//! back exactly ([`crate::encode_all`] semantics).
+//! the `gif` encoder writes none for a plain picture, so full-canvas
+//! opaque frames compose back exactly ([`crate::encode_all`]
+//! semantics). Encoder packets of plain pictures are rebuilt as
+//! inter-frame deltas (the `optimize_animation` option); when any
+//! packet is a layer — an image placed on a part of the Logical Screen,
+//! or one with a disposal method, as the encoder writes for a frame
+//! carrying the `image-layer` record ([`crate::layer`]) — the packets'
+//! rectangles, offsets and disposal methods are written as they are.
 //!
 //! Whole module gated behind the `registry` feature — the container
 //! surface is framework-side only.
@@ -279,7 +306,16 @@ pub fn open_demuxer(
 
     let mut metadata: Vec<(String, String)> = Vec::new();
     if let Some(n) = file.loop_count() {
-        metadata.push(("loop_count".into(), n.to_string()));
+        metadata.push((LOOP_COUNT_KEY.into(), repeats_to_plays(n).to_string()));
+    }
+    // §18.c.vii: the Background Color Index names a Global Color Table
+    // entry; without a table (or with an index past it) the file
+    // states no background colour.
+    if let Some(c) = file.background_color() {
+        metadata.push((
+            BACKGROUND_COLOR_KEY.into(),
+            format!("#{:02x}{:02x}{:02x}ff", c.r, c.g, c.b),
+        ));
     }
     for c in &s.comments {
         metadata.push(("comment".into(), String::from_utf8_lossy(c).into_owned()));
@@ -396,29 +432,144 @@ pub fn open_muxer(
 struct TextMetadata {
     /// One §24 Comment Extension per `comment` pair, in order.
     comments: Vec<String>,
-    /// The `loop_count` pair: `Some(Some(n))` writes a NETSCAPE2.0
-    /// *Looping* block with `n`, `Some(None)` (`-1`) writes none,
-    /// `None` leaves the packets' block / the `loop_count` option alone.
+    /// The `loop_count` pair, already in the file's unit:
+    /// `Some(Some(n))` writes a NETSCAPE2.0 *Looping* block with `n`
+    /// repeats, `Some(None)` (one play, or `-1`) writes none, `None`
+    /// leaves the packets' block / the `loop_count` option alone.
     loop_count: Option<Option<u16>>,
+    /// The `background_color` pair as 8-bit straight RGBA.
+    background: Option<[u8; 4]>,
 }
+
+/// The container string-metadata key of the animation's play count.
+pub const LOOP_COUNT_KEY: &str = "loop_count";
+
+/// The container string-metadata key of the animation's background
+/// colour: straight RGBA in hexadecimal, `#rrggbbaa` (the image
+/// gateway's `BACKGROUND_COLOR_KEY`).
+pub const BACKGROUND_COLOR_KEY: &str = "background_color";
 
 /// The container string-metadata keys the GIF muxer stores
 /// ([`Muxer::carries_metadata_key`]).
-pub const METADATA_KEYS: &[&str] = &["comment", "loop_count"];
+pub const METADATA_KEYS: &[&str] = &["comment", LOOP_COUNT_KEY, BACKGROUND_COLOR_KEY];
 
-/// Parse a `loop_count` metadata value: the NETSCAPE2.0 *Looping*
-/// field as [`Demuxer::metadata`] reports it (`0` = loop forever,
-/// `1..=65535`), or `-1` for "write no Looping block".
+/// The play count a NETSCAPE2.0 *Looping* field stands for: the field
+/// counts the repeats after the first pass
+/// (`docs/image/gif/netscape2.0-loop-extension.md`), so `n` reads as
+/// `n + 1` plays; `0` stays `0` (forever).
+pub fn repeats_to_plays(repeats: u16) -> u32 {
+    match repeats {
+        0 => 0,
+        n => u32::from(n) + 1,
+    }
+}
+
+/// The NETSCAPE2.0 *Looping* field for a play count, the inverse of
+/// [`repeats_to_plays`]: `0` (forever) → `Some(0)`; one play → `None`
+/// (no Looping block: a file without one plays once); `n` plays →
+/// `Some(n − 1)`, saturating at the 16-bit field (`65 536` plays and
+/// more are written as `65 535` repeats).
+pub fn plays_to_repeats(plays: u64) -> Option<u16> {
+    match plays {
+        0 => Some(0),
+        1 => None,
+        n => Some(u16::try_from(n - 1).unwrap_or(u16::MAX)),
+    }
+}
+
+/// Parse a `loop_count` metadata value — the number of plays, as
+/// [`Demuxer::metadata`] reports it (`0` = forever) — into the file's
+/// unit ([`plays_to_repeats`]); `-1` also means "write no Looping
+/// block".
 fn parse_loop_count_value(v: &str) -> CoreResult<Option<u16>> {
     let v = v.trim();
     if v == "-1" {
         return Ok(None);
     }
-    v.parse::<u16>().map(Some).map_err(|_| {
+    v.parse::<u64>().map(plays_to_repeats).map_err(|_| {
         CoreError::invalid(format!(
-            "GIF muxer: loop_count metadata must be -1 or 0..=65535 (got {v:?})"
+            "GIF muxer: loop_count metadata must be a number of plays (0 = forever) or -1 \
+             (got {v:?})"
         ))
     })
+}
+
+/// Parse a `background_color` metadata value: `#rrggbb`, `#rrggbbaa`
+/// or `#rrrrggggbbbbaaaa` (the `#` optional, either case) as 8-bit
+/// straight RGBA (a 16-bit channel keeps its high byte).
+fn parse_background_value(v: &str) -> CoreResult<[u8; 4]> {
+    let hex = v.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    let bad = || {
+        CoreError::invalid(format!(
+            "GIF muxer: background_color metadata must be #rrggbb, #rrggbbaa or \
+             #rrrrggggbbbbaaaa (got {v:?})"
+        ))
+    };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let digits = match hex.len() {
+        6 | 8 => 2,
+        16 => 4,
+        _ => return Err(bad()),
+    };
+    let mut out = [u8::MAX; 4];
+    for (i, o) in out.iter_mut().enumerate().take(hex.len() / digits) {
+        // The first two digits of a channel are its high byte.
+        *o = u8::from_str_radix(&hex[i * digits..i * digits + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+/// Make `file` state the background colour `rgba` (§18.c.vii
+/// Background Color Index into the Global Color Table). Returns `true`
+/// when `file` changed.
+///
+/// GIF stores an opaque table colour, so the nearest it can state is
+/// written: the entry that already holds the colour; else a new entry
+/// appended to a table with room (fewer than 256 entries); else the
+/// closest entry of the full table. A transparent colour (alpha below
+/// [`crate::quantize::ALPHA_OPAQUE_THRESHOLD`]) and a file without a
+/// Global Color Table have no representation — the file is left as it
+/// is.
+fn set_background(file: &mut GifFile, rgba: [u8; 4]) -> bool {
+    if rgba[3] < crate::quantize::ALPHA_OPAQUE_THRESHOLD {
+        return false;
+    }
+    let Some(table) = file.global_palette.as_mut() else {
+        return false;
+    };
+    let want = crate::image::Rgb {
+        r: rgba[0],
+        g: rgba[1],
+        b: rgba[2],
+    };
+    if table.get(usize::from(file.background_index)) == Some(&want) {
+        return false;
+    }
+    let index = match table.iter().position(|c| *c == want) {
+        Some(i) => i,
+        None if table.len() < 256 => {
+            table.push(want);
+            table.len() - 1
+        }
+        None => {
+            let distance = |c: &crate::image::Rgb| {
+                let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+                d(c.r, want.r) + d(c.g, want.g) + d(c.b, want.b)
+            };
+            table
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| distance(c))
+                .map_or(0, |(i, _)| i)
+        }
+    };
+    let index = index as u8;
+    let changed = file.background_index != index;
+    file.background_index = index;
+    changed
 }
 
 struct GifMuxer {
@@ -523,6 +674,9 @@ impl Muxer for GifMuxer {
                 if let Some(want) = self.text.loop_count {
                     changed |= set_loop_block(&mut file.blocks, want);
                 }
+                if let Some(rgba) = self.text.background {
+                    changed |= set_background(&mut file, rgba);
+                }
                 let missing = missing_stream_blocks(&stream_blocks, &file.blocks);
                 if !missing.is_empty() {
                     file.blocks.splice(0..0, missing);
@@ -541,6 +695,7 @@ impl Muxer for GifMuxer {
                     &self.packets,
                     self.loop_count,
                     self.text.loop_count,
+                    self.text.background,
                     &stream_blocks,
                     !self.split_packets,
                     self.optimize && !self.split_packets,
@@ -553,7 +708,7 @@ impl Muxer for GifMuxer {
         Ok(())
     }
 
-    /// Stores the two keys GIF has a field for ([`METADATA_KEYS`]):
+    /// Stores the three keys GIF has a field for ([`METADATA_KEYS`]):
     ///
     /// * `comment` — one §24 Comment Extension per pair, in order, ahead
     ///   of the first image (§24.e.ii). The value's UTF-8 bytes are the
@@ -561,11 +716,21 @@ impl Muxer for GifMuxer {
     ///   written as UTF-8, never transcoded). An empty value writes
     ///   nothing. A comment a packet or a `gif-comment` blob already
     ///   carries (same text) is written once.
-    /// * `loop_count` — the NETSCAPE2.0 *Looping* field as the demuxer
-    ///   reports it (`0` = loop forever, `n` = `n` repeats); `-1`
-    ///   writes no Looping block. It replaces the packets' own block
-    ///   and the stream's `loop_count` option. Any other value is
+    /// * `loop_count` — the number of plays, as the demuxer reports it
+    ///   (`0` = loop forever). The NETSCAPE2.0 *Looping* field counts
+    ///   repeats, so `n` plays are written as `n − 1`
+    ///   ([`plays_to_repeats`]): one play (or `-1`) writes no Looping
+    ///   block, more than 65 536 plays saturate at the 16-bit field. It
+    ///   replaces the packets' own block and the stream's `loop_count`
+    ///   option. A value that is not a number is
     ///   [`CoreError::InvalidData`].
+    /// * `background_color` — straight RGBA in hexadecimal (`#rrggbb`,
+    ///   `#rrggbbaa` or `#rrrrggggbbbbaaaa`), written as the §18.c.vii
+    ///   Background Color Index: the Global Color Table entry holding
+    ///   the colour, a new entry when the table has room, else the
+    ///   closest entry. A transparent colour and a file without a
+    ///   Global Color Table have no such field and leave the file as it
+    ///   is. A malformed value is [`CoreError::InvalidData`].
     ///
     /// GIF has no field for any other key (`title`, `artist`,
     /// `copyright`, …): those pairs are dropped without an error and
@@ -583,7 +748,8 @@ impl Muxer for GifMuxer {
         for (k, v) in metadata {
             match k.as_str() {
                 "comment" if !v.is_empty() => text.comments.push(v.clone()),
-                "loop_count" => text.loop_count = Some(parse_loop_count_value(v)?),
+                LOOP_COUNT_KEY => text.loop_count = Some(parse_loop_count_value(v)?),
+                BACKGROUND_COLOR_KEY => text.background = Some(parse_background_value(v)?),
                 _ => {}
             }
         }
@@ -710,6 +876,17 @@ fn missing_stream_blocks(stream_blocks: &[Block], present: &[Block]) -> Vec<Bloc
         .collect()
 }
 
+/// `true` when `file` holds an image that does not cover its Logical
+/// Screen at `(0, 0)` or carries a §23.c.iv Disposal Method other than
+/// "not specified".
+fn is_layered_stream(file: &GifFile) -> bool {
+    file.frames().any(|f| {
+        (f.left, f.top, f.width, f.height) != (0, 0, file.screen_width, file.screen_height)
+            || f.graphic_control
+                .is_some_and(|g| g.disposal != DisposalMethod::None)
+    })
+}
+
 /// Merge N complete GIF data streams (one per packet) into one animated
 /// file — see the module docs. `stream_blocks` are the stream-level
 /// metadata blocks, inserted ahead when no packet carries them.
@@ -717,6 +894,7 @@ fn merge_packets(
     packets: &[Packet],
     loop_count: Option<u16>,
     loop_override: Option<Option<u16>>,
+    background: Option<[u8; 4]>,
     stream_blocks: &[Block],
     dedupe_metadata: bool,
     optimize: bool,
@@ -821,11 +999,20 @@ fn merge_packets(
         blocks,
     };
     merged.upgrade_version_if_needed();
-    if optimize {
+    // A packet whose image is placed on a part of the screen or states
+    // a disposal method is a layer the caller laid out (the `gif`
+    // encoder writes neither for a plain picture): such a stream is
+    // written as it is.
+    let layered = files.iter().any(is_layered_stream);
+    if optimize && !layered {
         // Encoder packets are full-screen stills; written one after the
         // other they repeat everything that does not move. Rebuild them
         // as inter-frame deltas showing the same screens.
         merged.optimize();
+    }
+    // After the rebuild, which lays the Global Color Table out anew.
+    if let Some(rgba) = background {
+        set_background(&mut merged, rgba);
     }
     Ok(encode_file_with(&merged, &EncodeOptions::default())?)
 }

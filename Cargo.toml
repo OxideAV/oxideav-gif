@@ -62,3 +62,10 @@ harness = false
 [[bench]]
 name = "lzw"
 harness = false
+
+# The framework path (demuxer + decoder, encoder + muxer) through the
+# registry, default and layered, with per-run allocation counts.
+[[bench]]
+name = "registry"
+harness = false
+required-features = ["registry"]
