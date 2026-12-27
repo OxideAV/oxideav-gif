@@ -127,9 +127,10 @@ pub fn gradient(w: usize, h: usize) -> Vec<u8> {
             let v = y as f32 / (h - 1).max(1) as f32;
             let d = ((u - 0.35).powi(2) + (v - 0.6).powi(2)).sqrt();
             let spot = (1.0 - d * 2.2).max(0.0).powi(2) * 0.5;
-            for c in 0..3 {
-                let top = corners[0][c] + (corners[1][c] - corners[0][c]) * u;
-                let bot = corners[2][c] + (corners[3][c] - corners[2][c]) * u;
+            let [tl, tr, bl, br] = corners;
+            for (((tl, tr), bl), br) in tl.into_iter().zip(tr).zip(bl).zip(br) {
+                let top = tl + (tr - tl) * u;
+                let bot = bl + (br - bl) * u;
                 out.push(to_u8(top + (bot - top) * v + spot));
             }
         }
